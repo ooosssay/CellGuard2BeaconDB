@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CellGuard to BeaconDB</title>
+<style>
+  :root { color-scheme: light dark; --bg:#fff; --fg:#1a1a1a; --mut:#666; --card:#f3f3f5; --acc:#0a66d6; --bad:#c62828; --ok:#2e7d32; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#111; --fg:#eee; --mut:#999; --card:#1d1d20; --acc:#4d9bff; --bad:#ef6b6b; --ok:#66bb6a; } }
+  body { background:var(--bg); color:var(--fg); font:16px/1.45 -apple-system, system-ui, sans-serif; margin:0; padding:20px; max-width:640px; margin-inline:auto; }
+  h1 { font-size:1.4rem; margin:0 0 4px; }
+  p.sub { color:var(--mut); margin:0 0 16px; }
+  .card { background:var(--card); border-radius:12px; padding:14px; margin:12px 0; }
+  label { display:block; margin:8px 0 2px; font-size:.9rem; color:var(--mut); }
+  input[type=text], input[type=number] { width:100%; box-sizing:border-box; padding:10px; border-radius:8px; border:1px solid var(--mut); background:var(--bg); color:var(--fg); font-size:1rem; }
+  button { padding:11px 14px; border:0; border-radius:8px; background:var(--acc); color:#fff; font-size:1rem; margin:6px 6px 0 0; }
+  button:disabled { opacity:.4; }
+  button.sec { background:transparent; color:var(--acc); border:1px solid var(--acc); }
+  pre { white-space:pre-wrap; word-break:break-word; margin:0; font-size:.85rem; }
+  .bad { color:var(--bad); } .ok { color:var(--ok); }
+  details summary { cursor:pointer; color:var(--mut); }
+</style>
+</head>
+<body>
+<h1>CellGuard to BeaconDB</h1>
+<p class="sub">Converts a CellGuard <code>.cells2</code> export to Geosubmit v2 inside your browser. Nothing is sent anywhere until you tap Upload.</p>
+
+<div class="card">
+  <label for="file">1. Choose your .cells2 export</label>
+  <input id="file" type="file">
+  <label for="ua">User-Agent (optional, e.g. yourname-cell-upload/0.1 (you@email.com))</label>
+  <input id="ua" type="text" autocapitalize="off" autocorrect="off">
+  <details><summary>Filters</summary>
+    <label>Max seconds between cell and GPS fix</label><input id="gap" type="number" value="10">
+    <label>Max GPS accuracy (m)</label><input id="acc" type="number" value="50">
+    <label>Min seconds between reports of one cell</label><input id="int" type="number" value="10">
+  </details>
+  <button id="go">Convert</button>
+  <button id="uat" class="sec">Test User-Agent</button>
+</div>
+
+<div class="card" id="res" hidden>
+  <pre id="sum"></pre>
+  <button id="check" class="sec">Check what BeaconDB knows</button>
+  <button id="up">Upload to BeaconDB</button>
+  <button id="dl" class="sec">Download JSON</button>
+</div>
+<div class="card" id="logc" hidden><pre id="log"></pre></div>
+
+<p class="sub">The User-Agent field is a best effort: some browsers (Chrome) silently drop it, and sending it can make BeaconDB reject the request if it does not allow that header. If the direct upload is blocked, use Download JSON and submit it with curl from a computer. Review the JSON first: it contains your coordinates.</p>
+
+<script>
+const SUBMIT = "https://api.beacondb.net/v2/geosubmit";
+const GEOLOC = "https://api.beacondb.net/v1/geolocate";
+const RADIO = { LTE: "lte", GSM: "gsm", UMTS: "wcdma", WCDMA: "wcdma" };
+let body = null;
+const hdrs = () => { const h = { "Content-Type": "application/json" }; const ua = document.getElementById("ua").value.trim(); if (ua) h["User-Agent"] = ua; return h; };
+
+// ---- zip reading (no libraries) ----
+async function inflateRaw(bytes) {
+  const ds = new DecompressionStream("deflate-raw");
+  const stream = new Blob([bytes]).stream().pipeThrough(ds);
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+async function unzip(buf) {
+  const v = new DataView(buf), u8 = new Uint8Array(buf);
+  let e = -1;
+  for (let i = buf.byteLength - 22; i >= 0; i--) if (v.getUint32(i, true) === 0x06054b50) { e = i; break; }
+  if (e < 0) throw new Error("Not a zip file");
+  const n = v.getUint16(e + 10, true);
+  let p = v.getUint32(e + 16, true);
+  const out = {};
+  for (let k = 0; k < n; k++) {
+    const method = v.getUint16(p + 10, true), csize = v.getUint32(p + 20, true);
+    const nl = v.getUint16(p + 28, true), xl = v.getUint16(p + 30, true), cl = v.getUint16(p + 32, true);
+    const lho = v.getUint32(p + 42, true);
+    const name = new TextDecoder().decode(u8.subarray(p + 46, p + 46 + nl));
+    const dataStart = lho + 30 + v.getUint16(lho + 26, true) + v.getUint16(lho + 28, true);
+    const raw = u8.subarray(dataStart, dataStart + csize);
+    out[name] = method === 0 ? raw : method === 8 ? await inflateRaw(raw) : null;
+    p += 46 + nl + xl + cl;
+  }
+  return out;
+}
+
+// ---- CSV with quoted fields ----
+function parseCSV(text) {
+  const rows = []; let row = [], f = "", q = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) {
+      if (c === '"') { if (text[i + 1] === '"') { f += '"'; i++; } else q = false; }
+      else f += c;
+    } else if (c === '"') q = true;
+    else if (c === ",") { row.push(f); f = ""; }
+    else if (c === "\n" || c === "\r") {
+      if (c === "\r" && text[i + 1] === "\n") i++;
+      row.push(f); f = ""; if (row.length > 1 || row[0] !== "") rows.push(row); row = [];
+    } else f += c;
+  }
+  if (f !== "" || row.length) { row.push(f); rows.push(row); }
+  const h = rows.shift();
+  return rows.map(r => Object.fromEntries(h.map((k, i) => [k, r[i]])));
+}
+
+// ---- conversion ----
+function convert(locsRaw, cellsRaw, o) {
+  const locs = locsRaw.filter(r => +r.horizontalAccuracy <= o.maxAcc).sort((a, b) => +a.collected - +b.collected);
+  const lt = locs.map(r => +r.collected);
+  const cells = cellsRaw.sort((a, b) => +a.collected - +b.collected);
+  const items = [], last = {}; let skipped = 0;
+  for (const c of cells) {
+    const radio = RADIO[c.technology];
+    if (!radio || !+c.cell) { skipped++; continue; }
+    const t = +c.collected;
+    let lo = 0, hi = lt.length;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (lt[m] < t) lo = m + 1; else hi = m; }
+    const near = [lo - 1, lo].filter(j => j >= 0 && j < lt.length);
+    if (!near.length) { skipped++; continue; }
+    const j = near.reduce((a, b) => Math.abs(lt[a] - t) <= Math.abs(lt[b] - t) ? a : b);
+    if (Math.abs(lt[j] - t) > o.maxGap) { skipped++; continue; }
+    const key = [c.country, c.network, c.area, c.cell].join("/");
+    if (t - (last[key] ?? -1e9) < o.minInt) { skipped++; continue; }
+    last[key] = t;
+    let info = {}; try { info = JSON.parse(c.json || "{}"); } catch {}
+    const tower = { radioType: radio, mobileCountryCode: +c.country, mobileNetworkCode: +c.network,
+                    locationAreaCode: +c.area, cellId: +c.cell, age: 0 };
+    if (info.physicalCell) tower.primaryScramblingCode = info.physicalCell;
+    const l = locs[j];
+    items.push({ timestamp: Math.round(t * 1000),
+      position: { latitude: +l.latitude, longitude: +l.longitude,
+                  accuracy: Math.round(+l.horizontalAccuracy * 10) / 10,
+                  age: Math.round(Math.abs(lt[j] - t) * 1000), source: "gps" },
+      cellTowers: [tower] });
+  }
+  return { items, skipped };
+}
+
+// ---- User-Agent test (uses httpbin.org, which echoes request headers) ----
+async function testUA(ua, doFetch) {
+  if (!ua) return { kind: "empty" };
+  let r;
+  try { r = await doFetch("https://httpbin.org/headers", { headers: { "User-Agent": ua } }); }
+  catch (e) { return { kind: "blocked", msg: e.message }; }
+  if (!r.ok) return { kind: "http", status: r.status };
+  const got = (await r.json()).headers?.["User-Agent"];
+  return got === ua ? { kind: "sent", got } : { kind: "ignored", got };
+}
+
+// ---- UI ----
+const $ = id => document.getElementById(id);
+const log = (t, cls) => { $("logc").hidden = false; $("log").innerHTML = ""; const s = document.createElement("span"); s.className = cls || ""; s.textContent = t; $("log").append(s); };
+
+$("go").onclick = async () => {
+  const f = $("file").files[0];
+  if (!f) return log("Choose a file first.", "bad");
+  try {
+    const files = await unzip(await f.arrayBuffer());
+    if (!files["locations.csv"] || !files["user-cells.csv"])
+      throw new Error("Export must include Connected Cells and Locations.");
+    const dec = x => new TextDecoder().decode(x);
+    const r = convert(parseCSV(dec(files["locations.csv"])), parseCSV(dec(files["user-cells.csv"])),
+      { maxGap: +$("gap").value, maxAcc: +$("acc").value, minInt: +$("int").value });
+    body = { items: r.items };
+    const u = new Set(r.items.map(i => i.cellTowers[0].cellId));
+    $("sum").textContent = `${r.items.length} reports, ${u.size} unique cells (${r.skipped} rows skipped).`;
+    $("res").hidden = false; $("logc").hidden = true;
+  } catch (e) { log("Error: " + e.message, "bad"); }
+};
+
+$("uat").onclick = async () => {
+  const ua = $("ua").value.trim();
+  const r = await testUA(ua, fetch);
+  const m = {
+    empty: ["Type a User-Agent first.", "bad"],
+    sent: ["Your browser sent the custom User-Agent. It works.", "ok"],
+    ignored: ["Ignored. The server saw this instead:\n" + r.got + "\nUse the Python script or curl to set your own.", "bad"],
+    blocked: ["Request blocked (" + r.msg + "). The browser or the test server refused the custom header; BeaconDB may too.", "bad"],
+    http: ["Test server returned HTTP " + r.status + ".", "bad"],
+  }[r.kind];
+  log(m[0] + "\n\n(This test sends one request to httpbin.org, which only sees your IP and headers. It checks your browser, not BeaconDB.)", m[1]);
+};
+
+$("dl").onclick = () => {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(body, null, 1)], { type: "application/json" }));
+  a.download = "geosubmit.json"; a.click();
+};
+
+$("check").onclick = async () => {
+  const seen = new Map();
+  body.items.forEach(i => seen.set(i.cellTowers[0].cellId, i.cellTowers[0]));
+  let out = "";
+  try {
+    for (const [id, t] of [...seen].sort((a, b) => a[0] - b[0])) {
+      const { age, ...tw } = t;
+      const r = await fetch(GEOLOC, { method: "POST", headers: hdrs(),
+        body: JSON.stringify({ cellTowers: [tw] }) });
+      if (r.status === 404) { out += `${id}: not known\n`; continue; }
+      const j = await r.json().catch(() => ({}));
+      out += j.fallback ? `${id}: NOT known (IP guess only)\n` : r.ok ? `${id}: known, accuracy ${j.accuracy} m\n` : `${id}: HTTP ${r.status}\n`;
+    }
+    log(out);
+  } catch (e) { log(out + "\nRequest failed (likely blocked by CORS): " + e.message + "\nUse Download JSON and submit from a computer.", "bad"); }
+};
+
+$("up").onclick = async () => {
+  if (!confirm(`Upload ${body.items.length} reports, including your GPS coordinates, to BeaconDB?`)) return;
+  try {
+    const r = await fetch(SUBMIT, { method: "POST", headers: hdrs(), body: JSON.stringify(body) });
+    log(`HTTP ${r.status} ${r.statusText}`, r.ok ? "ok" : "bad");
+  } catch (e) { log("Upload failed (likely blocked by CORS): " + e.message + "\nUse Download JSON and submit with curl.", "bad"); }
+};
+</script>
+</body>
+</html>
