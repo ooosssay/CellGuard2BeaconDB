@@ -8,7 +8,10 @@
   :root { color-scheme: light dark; --bg:#fff; --fg:#1a1a1a; --mut:#666; --card:#f3f3f5; --acc:#0a66d6; --bad:#c62828; --ok:#2e7d32; }
   @media (prefers-color-scheme: dark) { :root { --bg:#111; --fg:#eee; --mut:#999; --card:#1d1d20; --acc:#4d9bff; --bad:#ef6b6b; --ok:#66bb6a; } }
   body { background:var(--bg); color:var(--fg); font:16px/1.45 -apple-system, system-ui, sans-serif; margin:0; padding:20px; max-width:640px; margin-inline:auto; }
+  .top { display:flex; justify-content:space-between; align-items:center; gap:12px; }
   h1 { font-size:1.4rem; margin:0 0 4px; }
+  a.gh { color:var(--fg); display:inline-flex; padding:6px; }
+  [hidden] { display:none !important; }
   p.sub { color:var(--mut); margin:0 0 16px; }
   .card { background:var(--card); border-radius:12px; padding:14px; margin:12px 0; }
   label { display:block; margin:8px 0 2px; font-size:.9rem; color:var(--mut); }
@@ -22,21 +25,30 @@
 </style>
 </head>
 <body>
-<h1>CellGuard to BeaconDB</h1>
+<div class="top">
+  <h1>CellGuard to BeaconDB</h1>
+  <a class="gh" href="https://github.com/ooosssay/CellGuard2BeaconDB" target="_blank" rel="noopener" aria-label="GitHub repository">
+    <svg viewBox="0 0 16 16" width="22" height="22" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+  </a>
+</div>
 <p class="sub">Converts a CellGuard <code>.cells2</code> export to Geosubmit v2 inside your browser. Nothing is sent anywhere until you tap Upload.</p>
 
 <div class="card">
-  <label for="file">1. Choose your .cells2 export</label>
+  <label for="ua">Step 1: confirm your browser can send this User-Agent</label>
+  <input id="ua" type="text" autocapitalize="off" autocorrect="off" value="cellguard-upload/0.1 (+https://github.com/ooosssay/CellGuard2BeaconDB)">
+  <button id="uat">Test User-Agent</button>
+  <pre id="uares" style="margin-top:10px"></pre>
+</div>
+
+<div class="card" id="main" hidden>
+  <label for="file">Step 2: choose your .cells2 export</label>
   <input id="file" type="file">
-  <label for="ua">User-Agent (optional, e.g. yourname-cell-upload/0.1 (you@email.com))</label>
-  <input id="ua" type="text" autocapitalize="off" autocorrect="off">
   <details><summary>Filters</summary>
     <label>Max seconds between cell and GPS fix</label><input id="gap" type="number" value="10">
     <label>Max GPS accuracy (m)</label><input id="acc" type="number" value="50">
     <label>Min seconds between reports of one cell</label><input id="int" type="number" value="10">
   </details>
   <button id="go">Convert</button>
-  <button id="uat" class="sec">Test User-Agent</button>
 </div>
 
 <div class="card" id="res" hidden>
@@ -47,7 +59,7 @@
 </div>
 <div class="card" id="logc" hidden><pre id="log"></pre></div>
 
-<p class="sub">The User-Agent field is a best effort: some browsers (Chrome) silently drop it, and sending it can make BeaconDB reject the request if it does not allow that header. If the direct upload is blocked, use Download JSON and submit it with curl from a computer. Review the JSON first: it contains your coordinates.</p>
+<p class="sub">If the direct upload is blocked by BeaconDB, use Download JSON and submit it with curl from a computer. Review the JSON first: it contains your coordinates.</p>
 
 <script>
 const SUBMIT = "https://api.beacondb.net/v2/geosubmit";
@@ -168,17 +180,21 @@ $("go").onclick = async () => {
   } catch (e) { log("Error: " + e.message, "bad"); }
 };
 
+const showMain = on => { $("main").hidden = !on; if (!on) { $("res").hidden = true; $("logc").hidden = true; } };
+$("ua").oninput = () => { showMain(false); $("uares").textContent = ""; };
 $("uat").onclick = async () => {
   const ua = $("ua").value.trim();
+  $("uares").className = ""; $("uares").textContent = "Testing...";
   const r = await testUA(ua, fetch);
   const m = {
     empty: ["Type a User-Agent first.", "bad"],
-    sent: ["Your browser sent the custom User-Agent. It works.", "ok"],
-    ignored: ["Ignored. The server saw this instead:\n" + r.got + "\nUse the Python script or curl to set your own.", "bad"],
-    blocked: ["Request blocked (" + r.msg + "). The browser or the test server refused the custom header; BeaconDB may too.", "bad"],
+    sent: ["Works: your browser sent the custom User-Agent. Continue below.", "ok"],
+    ignored: ["Ignored: the server saw this instead:\n" + r.got + "\nUse the Python script or curl to set your own.", "bad"],
+    blocked: ["Blocked (" + r.msg + "). The browser or the test server refused the custom header; BeaconDB may too.", "bad"],
     http: ["Test server returned HTTP " + r.status + ".", "bad"],
   }[r.kind];
-  log(m[0] + "\n\n(This test sends one request to httpbin.org, which only sees your IP and headers. It checks your browser, not BeaconDB.)", m[1]);
+  $("uares").className = m[1]; $("uares").textContent = m[0] + "\n(Sends one request to httpbin.org, which only sees your IP and headers. It checks your browser, not BeaconDB.)";
+  showMain(r.kind === "sent");
 };
 
 $("dl").onclick = () => {
